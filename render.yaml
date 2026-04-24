@@ -1,0 +1,71 @@
+services:
+  # ── Flask Web Application ────────────────────────────────────────
+  - type: web
+    name: crispit-web
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 3 --threads 2 --bind 0.0.0.0:$PORT run:app
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: FLASK_SECRET_KEY
+        sync: false
+      - key: FLASK_ENV
+        value: production
+      - key: FLASK_DEBUG
+        value: "false"
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+
+  # ── Telegram Bot ─────────────────────────────────────────────────
+  - type: worker
+    name: crispit-bot
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m bot.telegram_bot
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+
+  # ── Summary Worker ───────────────────────────────────────────────
+  # Note: No GEMINI_API_KEY or GROQ_API_KEY here.
+  # In production, this worker decrypts each user's own keys from the
+  # database at runtime using ENCRYPTION_KEY. That is the BYOK model.
+  - type: worker
+    name: crispit-summary-worker
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m workers.summary_worker
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+
+  # ── Tracking Worker ──────────────────────────────────────────────
+  - type: worker
+    name: crispit-tracking-worker
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m workers.tracking_worker
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false

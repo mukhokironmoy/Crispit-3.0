@@ -1,0 +1,22 @@
+# Virtual environment
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Environment secrets — NEVER commit
+.env
+
+# Local development artifacts
+*.sqlite3
+*.db
+instance/
+
+# Generated output files
+generated_pdfs/
+*.pdf
+
+# OS files
+.DS_Store
+Thumbs.db

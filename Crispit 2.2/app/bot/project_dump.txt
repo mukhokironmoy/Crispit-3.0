@@ -1,0 +1,1237 @@
+
+
+--- FILE: app.py ---
+
+import os
+from dotenv import load_dotenv
+from telegram.ext import Application, MessageHandler, CallbackQueryHandler, filters, CommandHandler
+from app.config.logging import logger
+from app.bot import router
+from app.bot.handlers import home, transcript, notes
+import asyncio
+
+def create_app():
+    
+    # Load the telegram bot token
+    load_dotenv()
+    BOT_TOKEN = os.getenv("telegram_token")
+
+    if not BOT_TOKEN:
+        raise RuntimeError("telegram_token is missing. Check .env and venv.")
+    
+    # Create the app
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
+
+    ''' ------------------------------------------------------------------------------------------------ '''
+    # SETTING UP THE LOGGERS
+
+    # Log Handler 1 : for logging all messages
+    async def log_all_messages(update, context):
+        if update.effective_message:
+            user = update.effective_user
+            chat = update.effective_chat
+            message = update.effective_message
+
+            text = message.text or message.caption if (message.text or message.caption) else None
+
+        logger.info(
+            "MSG | user_id=%s username=%s | text=%r",
+            user.id,
+            user.username,
+            text
+        )
+
+    # Registering Log Handler 1
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, log_all_messages), group=-1)
+
+    # Log Handler 2 : for logging all commands
+    async def log_all_commands(update, context):
+        if update.effective_message:
+            user = update.effective_user
+            chat = update.effective_chat
+            message = update.effective_message
+
+            command_text = message.text
+
+            logger.info(
+                "CMD | user_id=%s username=%s | command=%r",
+                user.id,
+                user.username,
+                command_text
+            )
+    
+    # Registering Log Handler 2
+    app.add_handler(MessageHandler(filters.COMMAND, log_all_commands),  group=-1)
+
+    # Log Handler 3 : for logging all button callbacks
+    async def log_all_callbacks(update, context):
+        if update.effective_message:
+            user = update.effective_user
+            chat = update.effective_chat
+            q = update.callback_query
+
+            logger.info(
+                "CBQ | user_id=%s username=%s | data=%r",
+                user.id,
+                user.username,
+                q.data
+            )
+
+    # Registering Log Handler 3
+    app.add_handler(CallbackQueryHandler(log_all_callbacks), group=-1)
+
+    # Error Handler
+    def telegram_error_handler(update, context):
+        logger.exception(
+            "Telegram error occurred",
+            exc_info=context.error
+        )
+
+    app.add_error_handler(telegram_error_handler)
+
+    # async def heartbeat():
+    #     while True:
+    #         logger.info("HEARTBEAT | loop alive")
+    #         await asyncio.sleep(5)
+
+    # app.create_task(heartbeat())
+
+    ''' ------------------------------------------------------------------------------------------------ '''
+
+    # Registering all handlers
+    home.register(app)   
+    router.register(app) 
+    notes.register(app)
+    # transcript.register(app)
+
+    logger.info("✅ Crispit Bot setup successfully!")
+    return app
+
+--- FILE: callbacks.py ---
+
+# Navigation
+CB_NAV_HOME = "nav:home"
+
+# Home screen
+CB_HOME_TRANSCRIPT = "home:transcript"
+CB_HOME_NOTES      = "home:notes"
+CB_HOME_HELP       = "home:help"
+
+# Notes screen
+CB_NOTES_MODES = "notes:choose_mode"
+CB_NOTES_OUTPUT = "notes:choose_output"
+CB_NOTES_OUTPUT_TEXT = "note_output:txt"
+CB_NOTES_OUTPUT_PDF = "note_output:pdf"
+
+
+
+--- FILE: router.py ---
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes, CommandHandler, CallbackQueryHandler, MessageHandler, filters
+from telegram.constants import ParseMode
+
+from app.bot.callbacks import *
+from app.bot.state_management import *
+
+# handlers
+from app.bot.handlers.home import show_home
+from app.bot.handlers.transcript import ask_transcript_url, transcript_url_handler
+from app.bot.handlers.notes import ask_notes_url, choose_processing_mode, choose_output_type, notes_url_handler
+
+# keyboards
+from app.bot.keyboards.home_kb import nav_home_keyboard
+
+async def button_router(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    callback = update.callback_query
+    await callback.answer()
+
+    if callback.data == CB_NAV_HOME:
+        await show_home(update, context)
+
+    elif callback.data == CB_HOME_TRANSCRIPT:
+        set_state(update, context, AWAITING_TRANSCRIPT_URL)
+        await ask_transcript_url(update, context)
+    
+    elif callback.data == CB_HOME_NOTES:
+        set_state(update, context, AWAITING_NOTES_URL)
+        await ask_notes_url(update, context)
+
+    elif callback.data == CB_NOTES_MODES:
+        set_state(update, context, CHOOSING_PROCESSING_MODE)
+        await choose_processing_mode(update, context)
+    
+    elif callback.data == CB_NOTES_OUTPUT:
+        set_state(update, context, CHOSSING_OUTPUT_TYPE)
+        await choose_output_type(update, context)
+
+async def text_router(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    state = get_state(context)
+
+    if state == AWAITING_TRANSCRIPT_URL:
+        await transcript_url_handler(update, context)
+    
+    elif state == AWAITING_NOTES_URL:
+        await notes_url_handler(update, context)
+
+    else:
+        await update.message.reply_text(
+            "Sorry! You seem to be in the wrong mode. Please try again!", reply_markup=nav_home_keyboard()
+        )
+
+def register(app):
+    app.add_handler(CallbackQueryHandler(button_router , pattern=r"^(nav:|home:|notes:)"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+
+--- FILE: state_management.py ---
+
+from telegram import Update
+from telegram.ext import ContextTypes
+from app.config.logging import logger
+
+# STATES
+NONE = "NONE"
+
+AWAITING_TRANSCRIPT_URL = "AWAITING_TRANSCRIPT_URL"
+GENERATING_TRANSCRIPT = "GENERATING_TRANSCRIPT"
+
+AWAITING_NOTES_URL = "AWAITING_NOTES_URL"
+GENERATING_NOTES = "GENERATING_NOTES"
+SENDING_NOTES = "SENDING_NOTES"
+CHOOSING_PROCESSING_MODE = "CHOOSING_PROCESSING_MODE"
+CHOSSING_OUTPUT_TYPE = "CHOOSING_OUTPUT_TYPE"
+CHOOSING_NOTES_MODE = "CHOOSING_NOTES_MODE"
+
+# STATE HELPERS
+def set_state(update: Update, context: ContextTypes.DEFAULT_TYPE, value: str):
+    context.chat_data["state"] = value
+    user = update.effective_user
+    logger.info(f"STATE | user_id={user.id} username={user.username} | STATE CHANGED TO {value}")
+
+def get_state(context: ContextTypes.DEFAULT_TYPE) -> str:
+    return context.chat_data.get("state", NONE)
+
+def clear_state(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.chat_data["state"] = NONE
+    user = update.effective_user
+    logger.info(f"STATE | user_id={user.id} username={user.username} | STATE CLEARED")
+
+--- FILE: handlers/home.py ---
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes, CommandHandler, CallbackQueryHandler, MessageHandler
+from telegram.constants import ParseMode
+from app.bot.state_management import *
+from app.db.base import SessionLocal
+from app.db.models import User
+from app.bot.keyboards.home_kb import nav_home_keyboard
+
+async def show_home(update:Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_state(update, context)
+    user = update.effective_user
+
+    # 1) Establishing the session
+    session = SessionLocal()
+
+    # 2) Check for existing user
+    existing_user = session.query(User).filter(User.id == user.id).first()
+
+    if existing_user is None:
+        logger.info(f" DB | user_id={user.id} username={user.username} | user does not exist in system. Registering now....")
+        
+        # 2.1) Creating new user object
+        new_user = User(
+            id = user.id,
+            username = user.username
+        )
+
+        # 2.2) Adding new user to db
+        try:
+            session.add(new_user)
+            session.commit()
+            logger.info(f" DB | user_id={user.id} username={user.username} | user registered successfully!")
+            existing_user = session.query(User).filter(User.id == user.id).first()
+
+        # 2.3) Fallback  
+        except Exception as e:
+            session.rollback()
+            logger.exception(f" DB | Fatal error during user registration")
+
+            error_text = (
+            "⚠️ *Something went wrong while setting things up.*\n\n"
+            "Please try again in a moment."
+            )
+
+            if update.message:
+                await update.message.reply_text(error_text, reply_markup=nav_home_keyboard, parse_mode=ParseMode.MARKDOWN)
+            elif update.callback_query:
+                await update.callback_query.answer()
+                await update.callback_query.message.edit_text(error_text, reply_markup=nav_home_keyboard, parse_mode=ParseMode.MARKDOWN)
+            
+            return
+        
+        finally:
+            session.close()
+
+    # # 3) Updating the chat context with the user data
+    # context.chat_data["user"] = existing_user
+    
+    # 4) Set the welcome text
+    welcome_text = f"Greetings {user.username}! Welcome to Crispit!\n\n🏠 *Crispit Bot — Home*\nWhat would you like to do today?"
+    
+    # 5) Set the buttons 
+    from app.bot.keyboards.home_kb import welcome_keyboard
+
+    # 6.1) If called from a command => send a new message
+    if update.message:
+        await update.message.reply_text(welcome_text, reply_markup= welcome_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    
+    # 6.2) If called from a button tap => edit the current message
+    elif update.callback_query:
+        callback = update.callback_query
+        await callback.answer()
+        await callback.message.edit_text(welcome_text, reply_markup = welcome_keyboard(), parse_mode = ParseMode.MARKDOWN)
+
+
+# Registering the handlers
+def register(app):
+    app.add_handler(CommandHandler("start", show_home))
+
+--- FILE: handlers/notes.py ---
+
+# python
+import asyncio
+
+# telegram
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes, CommandHandler, CallbackQueryHandler, MessageHandler, filters
+from telegram.constants import ParseMode
+from telegram.helpers import escape_markdown
+
+# handlers
+from app.bot.handlers.home import show_home
+
+# keyboards
+from app.bot.keyboards.home_kb import nav_home_keyboard
+from app.bot.keyboards.notes_kb import *
+from app.bot.state_management import *
+
+# callbacks
+from app.bot.callbacks import *
+
+# logging
+from app.config.logging import logger
+
+# services
+from app.services.youtube_data import *
+from app.services.transcriptor import *
+from app.services.notes_processor import *
+from app.services.input_validator import validate_input
+
+
+# jobs
+from app.bot.jobs.notes_job import notes_job
+
+# db
+from app.db.base import SessionLocal
+from app.db.models import *
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO ASK USER FOR URL
+async def ask_notes_url(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # 1) Establish the session
+    session = SessionLocal()
+
+    # 2) Check for last modes
+    try:
+        user_id = update.effective_user.id
+        user = session.query(User).filter(User.id == user_id).first()
+        current_mode = NotesModes.get_name_for_callback(session,user_id=user.id,callback_data=user.current_mode_callback)
+        current_processing = user.current_processing
+        output_type = NotesModes.get_output_for_callback(session,user_id=user.id,callback_data=user.current_mode_callback)
+
+    except Exception as e:
+        logger.exception(f" DB | Fatal error in fetching user\n{e}")
+
+        error_text = (
+            "⚠️ *Something went wrong while fetching the user.*\n\n"
+            "Please try again in a moment."
+            )
+        
+        await update.callback_query.message.edit_text(error_text, reply_markup=nav_home_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    
+    finally:
+        session.close()  
+
+    # 3) Return notes menu and prompt for url
+    await update.callback_query.message.edit_text(
+        f"📝 -- NOTES MODE -- 📝\n\n⏳ Processing Mode:- {current_processing}\n⚙️ Notes Mode:- {current_mode} (Output = {output_type})\n\n🔗 Please send the YouTube link(s) you want notes of:",
+        reply_markup= notes_main_kb()
+    )
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO RECEIVE THE URL
+async def notes_url_handler(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # 0) VERIFY STATE
+    ######################################################################
+    state = get_state(context)
+    user = update.effective_user
+
+    if state != AWAITING_NOTES_URL:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        await show_home(update, context)
+        return
+    
+    
+    # 1) GET VALID URLS AND INVALID URLS
+    ######################################################################
+    input = update.message.text
+
+    # Validate the input
+    valid_url_data, invalid_urls = validate_input(input, user)
+
+    
+    # 2) FETCH THE PROCESSING MODE
+    ######################################################################
+    session = SessionLocal()
+
+    try:
+        user_id = update.effective_user.id
+        user = session.query(User).filter(User.id == user_id).first()
+        current_processing = user.current_processing
+
+    except Exception as e:
+        logger.exception(f" DB | Fatal error in fetching user\n{e}")
+
+        error_text = (
+            "⚠️ *Something went wrong while fetching the user.*\n\n"
+            "Please try again in a moment."
+            )
+        
+        await update.message.reply_text(error_text, reply_markup=nav_home_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    
+    finally:
+        session.close()
+
+    
+    # 3) GET THE NOTES DATA FOR VALID URLS
+    ######################################################################
+
+    set_state(update, context, GENERATING_NOTES)
+
+    # Return response to update user
+    await update.message.reply_text(
+        "⌛ Generating notes now..."
+    )
+
+    # get the notes job results
+    notes_job_results = await notes_job(user, valid_url_data, current_processing)
+    logger.info(f"user_id={user.id} username={user.username} | Notes job results received as {notes_job_results}")
+
+
+    
+    # 4) SEND THE NOTES DATA AND THE INVALID URLS
+    ######################################################################
+
+    set_state(update, context, SENDING_NOTES)
+
+    await send_notes(update, context, notes_job_results, invalid_urls)
+    return
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO SEND THE NOTES
+async def send_notes(update, context, results, invalid_urls):
+    logger.info("Entered send notes handler")
+    logger.info(f"Results received as: \n{results}")
+    session = SessionLocal()
+
+    try:
+        user = session.query(User).filter(User.id == update.effective_user.id).first()
+        output_type = NotesModes.get_output_for_callback(session,user_id=user.id,callback_data=user.current_mode_callback)
+        logger.info(f"Output type extracted as: {output_type}")
+
+
+    except Exception as e:
+        logger.exception(f"DB | Fatal error in fetching user\n{e}")
+        await target.reply_text(
+            "⚠️ Something went wrong while fetching user preferences.",
+            reply_markup=nav_home_keyboard(),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+    
+    finally:
+        session.close()
+
+    # ------------------------------------------------------------------
+    # 1) VERIFY STATE
+    # ------------------------------------------------------------------
+
+    state = get_state(context)
+
+    if state != SENDING_NOTES:
+        logger.info(f"STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        await show_home(update, context)
+        return
+
+    target = update.message or update.callback_query.message
+
+    # ------------------------------------------------------------------
+    # 2) SEND NOTES
+    # ------------------------------------------------------------------
+    if output_type == "txt":
+        logger.info(f"user_id={user.id} username={user.username} | Sending notes as text")
+
+        for entry in results:
+            logger.info(f"send_notes | processing video_id={entry.get('video_id')}")
+
+            if entry.get("completed") is True:
+                try:
+                    with open(Path(entry["notes_path"]), "r", encoding="utf-8") as f:
+                        notes = f.read()
+
+                    final_output = f"{entry['title']}\n\n{notes}"
+
+                    await asyncio.wait_for(
+                        target.reply_text(final_output, parse_mode=ParseMode.MARKDOWN),
+
+                        timeout=10
+                    )
+
+                    logger.info(
+                        f"user_id={user.id} username={user.username} | Notes sent for {entry['video_id']}"
+                    )
+
+                except Exception as e:
+                    logger.exception(f"send_notes | Error sending notes\n{e}")
+                    await target.reply_text(
+                        f"⚠️ Failed to send notes for {entry['url']}"
+                    )
+
+            else:
+                await target.reply_text(
+                    f"⚠️ Could not generate notes for {entry['url']}.\nReason: {entry.get('reason')}",
+                    reply_markup=back_to_notes_kb()
+                )
+
+    elif output_type == "pdf":
+        logger.info(f"user_id={user.id} username={user.username} | PDF output selected")
+        # PDF handling will go here
+        pass
+
+    # ------------------------------------------------------------------
+    # 4) WARN ABOUT INVALID URLS
+    # ------------------------------------------------------------------
+    if invalid_urls:
+        invalid_text = "\n".join(invalid_urls)
+        await target.reply_text(
+            f"⚠️ Notes could not be generated for the following invalid URLs:\n{invalid_text}"
+        )
+
+    # ------------------------------------------------------------------
+    # 5) FOLLOW-UP OPTIONS
+    # ------------------------------------------------------------------
+    await target.reply_text(
+        "💡 What would you like to do next?",
+        reply_markup=notes_next_options_kb()
+    )
+    logger.info(f"user_id={user.id} username={user.username} | Next options sent to user.")
+
+    return
+
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO PROVIDE OPTIONS FOR PROCESSING MODES
+async def choose_processing_mode(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # 0) Check state
+    current_state = get_state(context)
+    user = update.effective_user
+
+    if current_state != CHOOSING_PROCESSING_MODE:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        set_state(update, context, AWAITING_NOTES_URL)
+        await ask_notes_url(update, context)
+        return
+
+    # 1) Establish the session
+    session = SessionLocal()
+
+    # 2) Get current modes
+    try: 
+        user_id = update.effective_user.id
+        user = session.query(User).filter(User.id == user_id).first()
+        current_mode = NotesModes.get_name_for_callback(session,user_id=user.id,callback_data=user.current_mode_callback)
+        current_processing = user.current_processing
+        output_type = NotesModes.get_output_for_callback(session,user_id=user.id,callback_data=user.current_mode_callback)
+
+
+    except Exception as e:
+        logger.exception(f" DB | Fatal error in fetching user\n{e}")
+
+        error_text = (
+            "⚠️ *Something went wrong while fetching the user.*\n\n"
+            "Please try again in a moment."
+            )
+        
+        await update.callback_query.message.edit_text(error_text, reply_markup=nav_home_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    
+    finally:
+        session.close()
+
+    # 3) Return processing mode menu
+    await update.callback_query.message.edit_text(
+        f"Please choose the type of processing you want:-", reply_markup=choose_processing_modes_kb(),parse_mode=ParseMode.MARKDOWN
+    )
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO SET THE PROCESSING MODE ONCE CHOSEN
+async def set_processing_mode(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # 0) Check state
+    current_state = get_state(context)
+    user = update.effective_user
+
+    if current_state != CHOOSING_PROCESSING_MODE:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        set_state(update, context, AWAITING_NOTES_URL)
+        await ask_notes_url(update, context)
+        return
+
+    # Choice made by user
+    callback = update.callback_query
+    await callback.answer()
+    choice = callback.data
+
+    # 1) Establish the session
+    session = SessionLocal()
+
+    # 2) Get user data
+    user_id = update.effective_user.id
+    user = session.query(User).filter(User.id == user_id).first()
+
+    # 3) Get processing modes
+    processing_modes = session.query(ProcessingModes).all()
+    
+    # 4) Create a mapping of each mode with its callback
+    processing_mode_mapping = dict({})
+    for mode in processing_modes:
+        processing_mode_mapping[mode.callback_data] = mode.name
+
+    # 5) Update the user data based on the choice
+    user.current_processing = processing_mode_mapping[choice]
+
+    try:
+        session.add(user)
+        session.commit()
+        logger.info(f" MODE | user_id={user_id} username={user.username} | User has changed processing mode to {processing_mode_mapping[choice]}")
+        user = session.query(User).filter(User.id == user_id).first()
+    except Exception as e:
+        session.rollback()
+        logger.exception(f" DB | Fatal error during processing mode updation\n{e}")
+
+        error_text = (
+            "⚠️ *Something went wrong while updating the processing mode.*\n\n"
+            "Please try again in a moment."
+            )
+        
+        await update.callback_query.message.edit_text(error_text, reply_markup=nav_home_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    
+    finally:
+        session.close()
+    
+    # 6) Return the note mode choosing prompt
+    set_state(update, context, CHOSSING_OUTPUT_TYPE)
+    await choose_output_type(update, context)
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO PROVIDE OPTIONS FOR OUTPUT TYPE
+async def choose_output_type(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # 0) Check state
+    current_state = get_state(context)
+    user = update.effective_user
+
+    if current_state != CHOSSING_OUTPUT_TYPE:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        set_state(update, context, AWAITING_NOTES_URL)
+        await ask_notes_url(update, context)
+        return
+
+    # # 1) Establish the session
+    # session = SessionLocal()
+
+    # # 2) Get current modes
+    # try: 
+    #     user_id = update.effective_user.id
+    #     user = session.query(User).filter(User.id == user_id).first()
+    #     current_mode = NotesModes.get_name_for_callback(session,user_id=user.id,callback_data=user.current_mode_callback)
+    #     current_processing = user.current_processing
+    #     current_output = user.current_output
+
+    # except Exception as e:
+    #     logger.exception(f" DB | Fatal error in fetching user\n{e}")
+
+    #     error_text = (
+    #         "⚠️ *Something went wrong while fetching the user.*\n\n"
+    #         "Please try again in a moment."
+    #         )
+        
+    #     await update.callback_query.message.edit_text(error_text, reply_markup=nav_home_keyboard(), parse_mode=ParseMode.MARKDOWN)
+    
+    # finally:
+    #     session.close()
+
+    # 3) Return processing mode menu
+    await update.callback_query.message.edit_text(
+        f"Please choose the output type you want:-", reply_markup=choose_output_type_kb(),parse_mode=ParseMode.MARKDOWN
+    )
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO SET THE OUTPUT TYPE ONCE CHOSEN
+async def set_output_type(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # 0) Check state
+    current_state = get_state(context)
+    user = update.effective_user
+
+    if current_state != CHOSSING_OUTPUT_TYPE:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        set_state(update, context, AWAITING_NOTES_URL)
+        await ask_notes_url(update, context)
+        return
+
+    # Choice made by user
+    callback = update.callback_query
+    await callback.answer()
+    choice = callback.data
+
+    # 1) Establish the session
+    session = SessionLocal()
+
+    # 2) Get user data
+    user_id = update.effective_user.id
+    user = session.query(User).filter(User.id == user_id).first()
+
+    session.close()
+
+
+    # 3) Update the user data based on the choice
+    if choice == CB_NOTES_OUTPUT_TEXT:
+        output_type = "txt"
+    elif choice == CB_NOTES_OUTPUT_PDF:
+        output_type = "pdf"
+
+   
+
+    
+    # 4) Return the note mode choosing prompt
+    set_state(update, context, CHOOSING_NOTES_MODE)
+    await update.callback_query.message.edit_text(f"Please choose the note mode that you want:-", reply_markup=choose_notes_modes_kb(output_type, user.id),parse_mode=ParseMode.MARKDOWN)
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO SET THE NOTES MODES
+async def set_notes_mode(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # 0) Check state
+    current_state = get_state(context)
+    user = update.effective_user
+    
+    if current_state != CHOOSING_NOTES_MODE:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        set_state(update, context, AWAITING_NOTES_URL)
+        await ask_notes_url(update, context)
+        return
+
+    # Choice made by user
+    callback = update.callback_query
+    await callback.answer() 
+    choice = callback.data
+
+    # 1) Establish the session
+    session = SessionLocal()
+
+    # 2) Get modes
+    user_id = update.effective_user.id
+    user = session.query(User).filter(User.id == user_id).first()
+    default_notes_modes = session.query(DefaultNotesModes).all()
+    notes_modes = session.query(NotesModes).filter(NotesModes.user_id == user_id).all()
+
+    # 3) Create mapping of all note modes
+    notes_modes_mapping = dict({})
+
+    for mode in default_notes_modes:
+        notes_modes_mapping[mode.callback_data] = mode.name
+
+    for mode in notes_modes:
+        notes_modes_mapping[mode.callback_data] = mode.name
+
+    # 4) Update the user data based on the choice
+    user.current_mode_callback = choice
+
+    try:
+        session.add(user)
+        session.commit()
+        logger.info(f" MODE | user_id={user_id} username={user.username} | User has changed notes mode to {notes_modes_mapping[choice]}")
+    except Exception as e:
+        session.rollback()
+        logger.exception(f" DB | Fatal error during processing mode updation\n{e}")
+
+        error_text = (
+            "⚠️ *Something went wrong while updating the notes mode.*\n\n"
+            "Please try again in a moment."
+            )
+        
+        await update.callback_query.message.edit_text(error_text, reply_markup=nav_home_keyboard(), parse_mode=ParseMode.MARKDOWN)
+ 
+    # 5) Return to Notes main page
+    set_state(update, context, AWAITING_NOTES_URL)
+    await ask_notes_url(update, context)
+
+"""------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------"""
+# Register
+def register(app):
+    app.add_handler(CallbackQueryHandler(set_processing_mode, pattern=r"^pr_mode:"))
+    app.add_handler(CallbackQueryHandler(set_output_type, pattern=r"^note_output:"))
+    app.add_handler(CallbackQueryHandler(set_notes_mode, pattern=r"^note_mode:"))
+
+
+
+--- FILE: handlers/transcript.py ---
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes, CommandHandler, CallbackQueryHandler, MessageHandler, filters
+from telegram.constants import ParseMode
+from app.bot.handlers.home import show_home
+from app.bot.keyboards.home_kb import nav_home_keyboard
+from app.bot.keyboards.transcript_kb import *
+from app.bot.state_management import *
+from app.config.logging import logger
+from app.services.transcriptor import *
+from app.services.youtube_data import get_video_id, get_yt_data
+from app.db.base import SessionLocal
+from app.db.models import *
+
+# FUNCTION TO ASK USER FOR URL
+async def ask_transcript_url(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.message.edit_text(
+        "🔗 Please send the YouTube link you want transcribed:",
+        reply_markup= nav_home_keyboard()
+    )
+
+"""---------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO RECEIVER THE URL
+async def transcript_url_handler(update:Update, context:ContextTypes.DEFAULT_TYPE):
+    # Fetch the user
+    user = update.effective_user
+
+    # Check state
+    state = get_state(context)
+    if state != AWAITING_TRANSCRIPT_URL:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        await show_home(update, context)
+        return
+    
+    # Fetch url
+    url = update.message.text
+    
+    # Get youtube data
+    youtube_data = get_yt_data(url)
+
+    # Get video id
+    try:
+        video_id = get_video_id(url)        
+    except Exception as e:
+        logger.error(f" user_id={user.id} username={user.username} | Invalid URL sent by user.")
+        await update.message.reply_text(
+            f"⚠️ {e}. Please enter a valid YouTube url.", reply_markup = back_to_transcript_kb()
+        )
+        return
+    
+    # Check if a request exists for the same video id
+    session = SessionLocal()
+    prev_request = session.query(ReusableRequests).filter(
+        (ReusableRequests.video_id == video_id) & 
+        (ReusableRequests.type=="Transcript")
+    ).first()
+    
+    # Check if the transcript file exists
+    if prev_request:
+        transcript_file = Path(prev_request.file_path)
+        
+        if transcript_file.exists():
+            logger.info(f" user_id={user.id} username={user.username} | Transcript exists in db and in storage")
+           
+            # Send the transcript file
+            try:
+                with open(transcript_file, "rb", encoding="utf-8") as f:
+                    await update.message.reply_document(
+                        document=f,
+                        filename="Transcript.txt",
+                        caption=f"📄 Your transcript for the video {youtube_data['Title']} is ready."
+                    )
+
+                logger.info(f" user_id={user.id} username={user.username} | Transcript sent to user.")
+                
+                # Send further options
+                await update.message.reply_text("💡 What would you like to do next?", reply_markup=transcript_next_options_kb())
+                return
+            
+            except Exception as e:
+                logger.error(f"⚠️ Error during sending the transcript to user: \n{e}")
+
+        else:
+            logger.info(f" user_id={user.id} username={user.username} | Request exists but transcript doesn't exist")
+
+    else:
+        logger.info(f" user_id={user.id} username={user.username} | No previous request exists for given video id.")
+
+
+    # Return response if caching not possible
+    await update.message.reply_text(
+        "⌛ Fetching the transcript now..."
+    )
+
+    # Send the transcript
+    set_state(update, context, GENERATING_TRANSCRIPT)
+    await send_transcript(update, context, video_id, youtube_data)
+
+    return
+
+"""---------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO SEND THE TRANSCRIPT
+async def send_transcript(update:Update, context:ContextTypes.DEFAULT_TYPE, video_id, youtube_data):
+    # Check state
+    state = get_state(context)
+    if state != GENERATING_TRANSCRIPT:
+        logger.info(f" STATE | user_id={user.id} username={user.username} | Access from illegal state")
+        await show_home(update, context)
+        return   
+    
+    # Fetch the user
+    user = update.effective_user
+
+    # Choose the transcipt
+    transcript = choose_transcript(video_id)
+
+    # If no transcript redirect to transcript home
+    if not transcript:
+        logger.error(f" user_id={user.id} username={user.username} | No subtitles available for url provided by user.")
+        await update.message.reply_text(
+            f"⚠️ There are no transcripts available for the url that you provided. Please try a different url.", reply_markup = back_to_transcript_kb()
+        )
+        return
+    
+    # Get the transcript
+    try:
+        transcript_file = await get_transcript(transcript, user, video_id)
+        logger.info(f" user_id={user.id} username={user.username} | Transcript generated successfuly for video id {video_id}")
+    except Exception as e:
+        logger.error(f" user_id={user.id} username={user.username} | Error while getting transcript.")
+        await update.message.reply_text(
+            f"⚠️ There was a problem while getting the transcript. Please try again.", reply_markup = back_to_transcript_kb()
+        )
+        return
+
+    # Establish the session
+    session = SessionLocal()
+
+    # Create the new request object
+    new_transcript_request = VideoRequests(user_id=user.id, video_id=video_id, transcript_path=transcript_file, completed=True)
+
+    # Create new cache object
+    new_cache = ReusableRequests(video_id=video_id, type="Transcript", file_path=transcript_file)
+    
+    # Save to db
+    try:
+        session.add(new_transcript_request)
+        session.add(new_cache)
+        session.commit()
+        logger.info(f"  DB | user_id={user.id} username={user.username} | Transcript request saved to db.")
+        
+    except Exception as e:
+        session.rollback()
+        logger.error(f" DB | user_id={user.id} username={user.username} |Error while saving transcript request to db.")
+
+    finally:
+        session.close()    
+
+    # Send the transcript file
+    try:
+        with open(transcript_file, "rb", encoding="utf-8") as f:
+            await update.message.reply_document(
+                document=f,
+                filename="Transcript.txt",
+                caption=f"📄 Your transcript for the video {youtube_data['Title']} is ready."
+            )
+
+        logger.info(f" user_id={user.id} username={user.username} | Transcript sent to user.")
+        
+    except Exception as e:
+        await update.message.reply_text(
+            f"⚠️ There was a problem while sending the transcript. Please try again.", reply_markup = back_to_transcript_kb()
+        )
+        logger.error(f"⚠️ Error during sending the transcript to user: \n{e}")
+        return
+
+
+    # Send further options
+    await update.message.reply_text("💡 What would you like to do next?", reply_markup=transcript_next_options_kb())
+    return
+
+"""---------------------------------------------------------------------------------------------------------------"""
+# FUNCTION TO FETCH THE TRANSCRIPT FOR NOTES PROCESS
+async def fetch_transcript_for_notes(user, video_id):
+
+    # GET DATA FROM DB IF ALREADY EXISTS
+    #########################################################################
+
+    # Check if a request exists for the same video id
+    session = SessionLocal()
+    prev_request = session.query(ReusableRequests).filter(
+        (ReusableRequests.video_id == video_id) & 
+        (ReusableRequests.type=="Transcript")
+    ).first()
+    
+    # Check if the transcript file exists
+    if prev_request:
+        transcript_file = Path(prev_request.file_path)
+        
+        if transcript_file.exists():
+            logger.info(f"user_id={user.id} username={user.username} | Transcript exists in db and in storage")
+           
+            # Send the transcript file
+            try:
+                with open(transcript_file, "rb", encoding="utf-8") as f:
+                    transcript = f.read()
+
+                logger.info(f"user_id={user.id} username={user.username} | Transcript extracted from db.")
+                return transcript           
+            
+            except Exception as e:
+                logger.error(f"⚠️ Error during extracting the transcript from db: \n{e}")
+
+        else:
+            logger.info(f"user_id={user.id} username={user.username} | Request exists but transcript doesn't exist")
+
+    else:
+        logger.info(f"user_id={user.id} username={user.username} | No previous request exists for given video id.")
+
+
+    # OTHERWISE GENERATE A NEW TRANSCRIPT
+    #########################################################################
+
+    # choose a transcript option
+    transcript_object = choose_transcript(video_id)
+
+    # If no transcript return None
+    if not transcript_object:
+        logger.error(f"user_id={user.id} username={user.username} | No subtitles available for url provided by user.")
+        transcript = None
+        return transcript
+    
+    # Get the transcript if available
+    try:
+        transcript_file = await get_transcript(transcript_object, user, video_id)
+        logger.info(f"user_id={user.id} username={user.username} | Transcript generated successfuly for video id {video_id}")
+    except Exception as e:
+        logger.error(f"user_id={user.id} username={user.username} | Error while getting transcript.")
+
+
+    # SAVE TO DB
+    #########################################################################
+
+    # Create the new request object
+    new_transcript_request = VideoRequests(user_id=user.id, video_id=video_id, transcript_path=transcript_file, completed=True)
+
+    # Create new cache object
+    new_cache = ReusableRequests(video_id=video_id, type="Transcript", file_path=transcript_file)
+    
+    # Save to db
+    try:
+        session.add(new_transcript_request)
+        session.add(new_cache)
+        session.commit()
+        logger.info(f"DB | user_id={user.id} username={user.username} | Transcript request saved to db.")
+        
+    except Exception as e:
+        session.rollback()
+        logger.error(f"DB | user_id={user.id} username={user.username} |Error while saving transcript request to db.")
+
+    finally:
+        session.close()    
+
+    # RETURN THE TRANSCRIPT
+    #########################################################################
+    with open(transcript_file, "rb", encoding="utf-8") as f:
+        transcript = f.read()
+        logger.info(f"user_id={user.id} username={user.username} | Transcript extracted from db.")
+        return transcript 
+    
+"""---------------------------------------------------------------------------------------------------------------"""
+# # REGISTER THE HANDLERS
+# def register(app):
+#     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, transcript_url_handler))
+        
+
+--- FILE: jobs/notes_job.py ---
+
+# processors
+from app.services.notes_processor import *
+
+# services
+from app.services.input_validator import validate_input
+
+async def notes_job(user:User, valid_url_data:list, current_processing:str):
+
+    # If there is atleast one valid url then generate notes
+    if len(valid_url_data)>0:
+
+        # Route the input data to their respective processors and return the final output
+
+        if current_processing == "Single":
+            # Get result
+            process_results = [await single_processor(user, valid_url_data[0])]
+            logger.info(f"user_id={user.id} username={user.username} | Process result received as {process_results}")
+            
+            return process_results
+
+        elif current_processing == "Batch (Default)":
+            pass
+        
+        elif current_processing == "Batch (One per page)":
+            pass
+    
+    # Otherwise return an empty list
+    else:
+        process_results = []
+
+--- FILE: keyboards/home_kb.py ---
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes
+from app.bot.callbacks import *
+
+def welcome_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🖨️ Get Transcript", callback_data=CB_HOME_TRANSCRIPT)],
+        [InlineKeyboardButton("📝 Get Notes", callback_data=CB_HOME_NOTES)],
+        [InlineKeyboardButton("ℹ️ Help", callback_data=CB_HOME_HELP)],        
+    ])
+
+def nav_home_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Return to Home", callback_data=CB_NAV_HOME)]
+    ])
+
+--- FILE: keyboards/notes_kb.py ---
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes
+from app.bot.callbacks import *
+from app.db.base import SessionLocal
+from app.db.models import ProcessingModes, User, DefaultNotesModes, NotesModes
+from app.config.logging import logger
+
+def notes_main_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚙️ Change Mode", callback_data=CB_NOTES_MODES)],
+        [InlineKeyboardButton("⬅️ Return to Home", callback_data=CB_NAV_HOME)]
+    ])
+
+def back_to_notes_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Return to Notes Page", callback_data=CB_HOME_NOTES)]
+    ])
+
+def choose_processing_modes_kb() -> InlineKeyboardMarkup:
+    # 1) Establish the session
+    session = SessionLocal()
+
+    # 2) Fetch Processing modes
+    try:
+        processing_modes = session.query(ProcessingModes).all()
+
+        # 3) Create a mapping of each mode with its callback
+        processing_mode_mapping = dict({})
+        for mode in processing_modes:
+            processing_mode_mapping[mode.name] = mode.callback_data
+
+        # 4) Create a list of buttons
+        buttons = []
+        for mode in processing_mode_mapping.keys():
+            buttons.append([InlineKeyboardButton(f"{mode}", callback_data=processing_mode_mapping[mode])])
+
+        buttons.append([InlineKeyboardButton("⬅️ Go Back", callback_data=CB_HOME_NOTES)])
+        return InlineKeyboardMarkup(buttons)
+    except Exception as e:
+        logger.exception(f" DB | Fatal error while creating processing modes keyboard\n {e}")
+    finally:
+        session.close()
+
+def choose_output_type_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💬 Text", callback_data=CB_NOTES_OUTPUT_TEXT)],
+        [InlineKeyboardButton("📑 Pdf", callback_data=CB_NOTES_OUTPUT_PDF)]
+    ])
+
+
+def choose_notes_modes_kb(output_type, id) -> InlineKeyboardMarkup:
+    # 1) Establish the session
+    session = SessionLocal()
+
+    try:
+        # 2) Get note modes
+        default_notes_modes = session.query(DefaultNotesModes).filter(DefaultNotesModes.output_type == output_type).all()
+        notes_modes = session.query(NotesModes).filter(NotesModes.user_id == id, NotesModes.output_type == output_type).all()
+
+        # 3) Create list of all note modes
+        all_modes = []
+
+        for mode in default_notes_modes:
+            all_modes.append({
+                "name": mode.name,
+                "callback_data":mode.callback_data,
+                "output_type":mode.output_type
+            })
+
+        for mode in notes_modes:
+            all_modes.append({
+                "name": mode.name,
+                "callback_data":mode.callback_data,
+                "output_type":mode.output_type
+            })
+
+        # 4) Create button list
+        buttons = []
+        for mode in all_modes:
+            buttons.append([InlineKeyboardButton(mode["name"], callback_data=mode["callback_data"])])
+        
+        buttons.append([InlineKeyboardButton("⬅️ Go Back", callback_data=CB_NOTES_OUTPUT)])
+        
+        # 5) Return the keyboard
+        return InlineKeyboardMarkup(buttons)
+    
+    except Exception as e:
+        logger.exception(f" DB | Fatal error while creating notes modes keyboard\n {e}")
+    finally:
+        session.close()
+
+def notes_next_options_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Get notes for another video", callback_data=CB_HOME_NOTES)],
+        [InlineKeyboardButton("⬅️ Back to Home", callback_data=CB_NAV_HOME)]
+    ])
+
+
+--- FILE: keyboards/transcript_kb.py ---
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes
+from app.bot.callbacks import *
+
+def back_to_transcript_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Return to Notes Page", callback_data=CB_HOME_TRANSCRIPT)]
+    ])
+
+def transcript_next_options_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Transcribe another video", callback_data=CB_HOME_TRANSCRIPT)],
+        [InlineKeyboardButton("⬅️ Back to Home", callback_data=CB_NAV_HOME)]
+    ])

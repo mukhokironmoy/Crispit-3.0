@@ -1,0 +1,58 @@
+{% extends 'base.html' %}
+{% block title %}Login{% endblock %}
+
+{% block body %}
+<div class="d-flex min-vh-100 flex-column justify-content-center align-items-center bg-light">
+    
+    <!-- Logo, top left or centered? The figma panel shows logo at top left outside card, but centered is cleaner. Let's make it top left for the whole page like figma, or centered. I'll center it above card for balance. -->
+    <div class="w-100 position-absolute top-0 start-0 p-4">
+        <a href="{{ url_for('index') }}" class="text-decoration-none crispit-logo fs-4">
+            <i class="bi bi-robot me-2"></i>Crispit
+        </a>
+    </div>
+
+    <!-- Auth Card -->
+    <div class="card border-0 shadow-sm p-4 p-md-5 mx-3 mx-md-0" style="width: 100%; max-width: 420px; border-radius: 16px;">
+        <h4 class="fw-bold text-center mb-1">Welcome back</h4>
+        <p class="text-secondary text-center small mb-4">Log in to your account to continue.</p>
+
+        <form method="POST" action="{{ url_for('login') }}">
+            
+            <div class="mb-3">
+                <label for="email" class="form-label small fw-semibold text-secondary">Email address</label>
+                <input type="email" class="form-control" id="email" name="email" placeholder="name@company.com" required autofocus>
+            </div>
+            
+            <div class="mb-4">
+                <label for="password" class="form-label small fw-semibold text-secondary d-flex justify-content-between">
+                    <span>Password</span>
+                    <a href="#" class="text-decoration-none small text-primary">Forgot password?</a>
+                </label>
+                <input type="password" class="form-control" id="password" name="password" placeholder="••••••••" required>
+            </div>
+            
+            <button type="submit" class="btn btn-primary w-100 py-2 rounded-3 mb-4">Log in to account</button>
+            
+        </form>
+
+        <div class="d-flex align-items-center mb-4">
+            <hr class="flex-grow-1 text-muted">
+            <span class="px-3 small text-muted">OR</span>
+            <hr class="flex-grow-1 text-muted">
+        </div>
+
+        <div class="d-flex gap-2 mb-4">
+            <button class="btn border bg-white flex-grow-1 d-flex align-items-center justify-content-center rounded-3 py-2 fw-semibold text-secondary shadow-sm">
+                <i class="bi bi-google text-danger me-2"></i> Google
+            </button>
+            <button class="btn border bg-white flex-grow-1 d-flex align-items-center justify-content-center rounded-3 py-2 fw-semibold text-secondary shadow-sm">
+                <i class="bi bi-apple text-dark me-2"></i> Apple
+            </button>
+        </div>
+
+        <div class="text-center mt-2">
+            <p class="small text-secondary mb-0">Don't have an account? <a href="{{ url_for('register') }}" class="text-primary fw-semibold text-decoration-none">Sign Up</a></p>
+        </div>
+    </div>
+</div>
+{% endblock %}
