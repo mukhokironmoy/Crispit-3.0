@@ -1,7 +1,5 @@
 """
-run.py — Development entry point for Crispit
-Runs the Telegram bot by default.
-Use MODE=web to run the Flask web app instead.
+run.py — Crispit Development Entry Point (Web Only)
 """
 
 import os
@@ -9,22 +7,36 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-MODE = os.getenv("MODE", "bot").lower()
+# =========================
+# ENV CONFIG
+# =========================
+MODE = os.getenv("MODE", "app").lower()
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
-if MODE == "web":
-    # Run Flask web app
-    from app import create_app
-    app = create_app()
-    if __name__ == "__main__":
-        app.run(debug=True, port=5000)
+# =========================
+# LOGGING
+# =========================
+from config.logging_setup import setup_logging, get_logger
 
-else:
-    # Run Telegram bot (default)
-    from app.bot.app import create_app
-    from app.config.logging import logger
+setup_logging(context="app")
+logger = get_logger(__name__)
 
-    if __name__ == "__main__":
-        logger.info("🤖 Starting Crispit Telegram Bot...")
-        app = create_app()
-        logger.info("✅ Bot initialized. Starting polling...")
-        app.run_polling(close_loop=False)
+logger.info(f"Starting Crispit | mode={MODE} | log_level={LOG_LEVEL}")
+
+# =========================
+# RUN WEB APP
+# =========================
+from app import create_app
+
+app = create_app()
+
+if __name__ == "__main__":
+    if MODE != "app":
+        logger.warning(f"MODE='{MODE}' not implemented. Defaulting to web app.")
+
+    logger.info("🌐 Running Flask Web App on port 5000")
+    app.run(
+        debug=(LOG_LEVEL == "DEBUG"),
+        use_reloader=(LOG_LEVEL == "DEBUG"),
+        port=5000
+    )

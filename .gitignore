@@ -16,7 +16,15 @@ instance/
 # Generated output files
 generated_pdfs/
 *.pdf
+data/
+logs/
+
+# Legacy reference folders
+Crispit 2.2/
 
 # OS files
 .DS_Store
 Thumbs.db
+
+# legacy code
+legacy/

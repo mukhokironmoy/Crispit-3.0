@@ -1,0 +1,546 @@
+
+
+--- FILE: conftest.py ---
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config.logging_setup import setup_logging
+
+def pytest_configure(config):
+    setup_logging(context="test")
+
+--- FILE: test_crypto.py ---
+
+"""
+tests/test_crypto.py
+
+Verifies that encryption and decryption work correctly with your ENCRYPTION_KEY.
+Run with: python -m tests.test_crypto
+"""
+
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from db.crypto import encrypt_key, decrypt_key, get_key_hint
+
+
+def test_crypto():
+    print("Testing encryption utility...")
+
+    fake_key = "AIzaSyExampleFakeKeyForTestingOnly1234"
+
+    encrypted = encrypt_key(fake_key)
+    assert encrypted != fake_key, "Encrypted value should differ from plaintext"
+    assert len(encrypted) > 0
+    print(f"  ✓ Encryption produces ciphertext (length: {len(encrypted)})")
+
+    decrypted = decrypt_key(encrypted)
+    assert decrypted == fake_key, f"Decrypted '{decrypted}' does not match original"
+    print(f"  ✓ Decryption recovers original value exactly")
+
+    hint = get_key_hint(fake_key)
+    assert hint == fake_key[-4:]
+    print(f"  ✓ Key hint is correct: '...{hint}'")
+
+    encrypted_again = encrypt_key(fake_key)
+    assert encrypted_again != encrypted, "Each encryption call should produce unique ciphertext"
+    assert decrypt_key(encrypted_again) == fake_key
+    print(f"  ✓ Each encryption is unique (random IV) but decrypts correctly")
+
+    print("\nAll encryption tests passed.\n")
+
+
+if __name__ == "__main__":
+    test_crypto()
+
+--- FILE: test_db_connection.py ---
+
+"""
+tests/test_db_connection.py
+
+Verifies Supabase connection, seed data, and BYOK table existence.
+Run with: python -m tests.test_db_connection
+"""
+
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from db.client import get_service_client
+
+EXPECTED_MODES = {"text_crisp", "text_short", "pdf_crisp", "pdf_medium", "pdf_detailed"}
+
+
+def test_connection():
+    print("Testing Supabase connection and seed data...")
+    print()
+    client = get_service_client()
+    all_passed = True
+
+    # Test 1: note_modes table
+    result = client.table("note_modes").select("mode_key, display_name, output_type").execute()
+    modes = result.data
+    found_keys = {m["mode_key"] for m in modes}
+
+    if found_keys == EXPECTED_MODES:
+        print(f"✓ note_modes: found all {len(modes)} expected modes")
+        for m in modes:
+            print(f"    {m['mode_key']:15s}  {m['output_type']:5s}  {m['display_name']}")
+    else:
+        missing = EXPECTED_MODES - found_keys
+        print(f"✗ note_modes: missing modes: {missing}")
+        print("  → Run: python -m db.seed")
+        all_passed = False
+
+    print()
+
+    # Test 2: prompt_templates table
+    result = client.table("prompt_templates").select("mode_key, version, is_active").execute()
+    prompts = result.data
+    prompt_keys = {p["mode_key"] for p in prompts}
+
+    if prompt_keys == EXPECTED_MODES:
+        print(f"✓ prompt_templates: found all {len(prompts)} expected templates")
+        for p in prompts:
+            status = "active" if p["is_active"] else "inactive"
+            print(f"    {p['mode_key']:15s}  v{p['version']}  ({status})")
+    else:
+        missing = EXPECTED_MODES - prompt_keys
+        print(f"✗ prompt_templates: missing templates: {missing}")
+        all_passed = False
+
+    print()
+
+    # Test 3: user_api_keys table (BYOK)
+    try:
+        client.table("user_api_keys").select("id").limit(1).execute()
+        print("✓ user_api_keys table exists and is accessible")
+    except Exception as e:
+        print(f"✗ user_api_keys table error: {e}")
+        print("  → Re-run the SQL from Section 9.3 in Supabase SQL Editor")
+        all_passed = False
+
+    print()
+
+    if all_passed:
+        print("=" * 50)
+        print("All checks passed. Supabase setup is correct.")
+        print("=" * 50)
+    else:
+        print("=" * 50)
+        print("Some checks failed. See messages above.")
+        print("=" * 50)
+
+    return all_passed
+
+
+if __name__ == "__main__":
+    test_connection()
+
+--- FILE: test_llm_client.py ---
+
+# # test_llm_client.py
+
+import pytest
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config.settings import settings
+from engine.llm_client import build_llm, get_llm_model_name
+
+
+def test_gemini_key_loaded_from_env():
+    assert settings.GEMINI_API_KEY
+    assert settings.GEMINI_API_KEY != "your-gemini-api-key-here"
+
+
+def test_groq_key_loaded_from_env():
+    assert settings.GROQ_API_KEY
+    assert settings.GROQ_API_KEY != "your-groq-api-key-here"
+
+
+def test_build_gemini_client_from_env():
+    if not settings.GEMINI_API_KEY:
+        pytest.skip("GEMINI_API_KEY not set")
+
+    llm = build_llm(
+        "gemini",
+        settings.GEMINI_API_KEY,
+        model_name=settings.GEMINI_MODEL,
+    )
+
+    assert llm.__class__.__name__ == "ChatGoogleGenerativeAI"
+    assert get_llm_model_name(llm).endswith(settings.GEMINI_MODEL)
+
+
+def test_build_groq_client_from_env():
+    if not settings.GROQ_API_KEY:
+        pytest.skip("GROQ_API_KEY not set")
+
+    llm = build_llm(
+        "groq",
+        settings.GROQ_API_KEY,
+        model_name=settings.GROQ_MODEL,
+    )
+
+    assert llm.__class__.__name__ == "ChatGroq"
+    assert get_llm_model_name(llm) == settings.GROQ_MODEL
+
+
+@pytest.mark.integration
+def test_gemini_live_call():
+    if not settings.GEMINI_API_KEY:
+        pytest.skip("GEMINI_API_KEY not set")
+
+    llm = build_llm(
+        "gemini",
+        settings.GEMINI_API_KEY,
+        model_name=settings.GEMINI_MODEL,
+    )
+    response = llm.invoke("Reply with exactly: Gemini working")
+
+    assert "gemini working" in str(response.content.lower())
+
+
+@pytest.mark.integration
+def test_groq_live_call():
+    if not settings.GROQ_API_KEY:
+        pytest.skip("GROQ_API_KEY not set")
+
+    llm = build_llm(
+        "groq",
+        settings.GROQ_API_KEY,
+        model_name=settings.GROQ_MODEL,
+    )
+    response = llm.invoke("Reply with exactly: Groq working")
+
+    assert "groq working" in str(response.content.lower())
+
+# pytest tests/test_llm_client.py
+# pytest tests/test_llm_client.py -m integration
+
+
+--- FILE: test_llm_errors.py ---
+
+
+
+--- FILE: test_output_validator.py ---
+
+# tests/test_output_validator.py
+
+import pytest
+
+from engine.output_validator import (
+    validate_summary_output,
+    strip_markdown_fences,
+)
+
+
+# =========================
+# 1. VALID CASES
+# =========================
+
+def test_valid_text_summary():
+    raw = """
+    {
+        "channel_name": "Test",
+        "video_title": "Video",
+        "mode": "text_crisp",
+        "points": ["a", "b", "c"]
+    }
+    """
+    result = validate_summary_output(raw, "text_crisp")
+    assert result["mode"] == "text_crisp"
+
+
+def test_markdown_fenced_json():
+    raw = """```json
+    {
+        "channel_name": "Test",
+        "video_title": "Video",
+        "mode": "text_crisp",
+        "points": ["a", "b", "c"]
+    }
+    ```"""
+    result = validate_summary_output(raw, "text_crisp")
+    assert result["mode"] == "text_crisp"
+
+
+# =========================
+# 2. FAILURE CASES
+# =========================
+
+def test_missing_points():
+    raw = """
+    {
+        "channel_name": "Test",
+        "video_title": "Video",
+        "mode": "text_crisp"
+    }
+    """
+    with pytest.raises(ValueError):
+        validate_summary_output(raw, "text_crisp")
+
+
+def test_wrong_mode():
+    raw = """
+    {
+        "channel_name": "Test",
+        "video_title": "Video",
+        "mode": "text_short",
+        "points": ["a","b","c"]
+    }
+    """
+    with pytest.raises(ValueError):
+        validate_summary_output(raw, "text_crisp")
+
+
+def test_invalid_json():
+    raw = "{ invalid json }"
+    with pytest.raises(ValueError):
+        validate_summary_output(raw, "text_crisp")
+
+
+def test_too_many_text_crisp_points():
+    raw = """
+    {
+        "channel_name": "Test",
+        "video_title": "Video",
+        "mode": "text_crisp",
+        "points": ["1","2","3","4","5","6","7","8","9","10","11"]
+    }
+    """
+    with pytest.raises(ValueError):
+        validate_summary_output(raw, "text_crisp")
+
+
+# =========================
+# 3. PDF CASES
+# =========================
+
+def test_valid_pdf_medium():
+    raw = """
+    {
+        "channel_name": "Test",
+        "video_title": "Video",
+        "video_url": "url",
+        "mode": "pdf_medium",
+        "sections": [
+            {"title": "S1", "points": ["a","b"]},
+            {"title": "S2", "points": ["c","d"]}
+        ],
+        "key_takeaways": ["t1", "t2"]
+    }
+    """
+    result = validate_summary_output(raw, "pdf_medium")
+    assert result["mode"] == "pdf_medium"
+
+
+def test_invalid_pdf_medium_sections():
+    raw = """
+    {
+        "channel_name": "Test",
+        "video_title": "Video",
+        "video_url": "url",
+        "mode": "pdf_medium",
+        "sections": [],
+        "key_takeaways": ["t1", "t2"]
+    }
+    """
+    with pytest.raises(ValueError):
+        validate_summary_output(raw, "pdf_medium")
+
+--- FILE: test_pdf_renderer.py ---
+
+# tests/test_pdf_renderer.py
+
+from pathlib import Path
+
+from engine.pdf_renderer import render_summary_pdf
+
+
+# =========================
+# SAMPLE FIXTURES
+# =========================
+
+def sample_crisp():
+    return {
+        "video_title": "Test Video Crisp",
+        "channel_name": "Test Channel",
+        "video_url": "https://example.com",
+        "mode": "pdf_crisp",
+        "points": ["Point 1", "Point 2", "Point 3"],
+    }
+
+
+def sample_medium():
+    return {
+        "video_title": "Test Video Medium",
+        "channel_name": "Test Channel",
+        "video_url": "https://example.com",
+        "mode": "pdf_medium",
+        "sections": [
+            {
+                "title": "Section 1",
+                "points": ["A", "B"],
+            }
+        ],
+        "key_takeaways": ["Takeaway 1"],
+    }
+
+
+def sample_detailed():
+    return {
+        "video_title": "Test Video Detailed",
+        "channel_name": "Test Channel",
+        "video_url": "https://example.com",
+        "mode": "pdf_detailed",
+        "sections": [
+            {
+                "title": "Deep Section",
+                "points": ["X", "Y", "Z"],
+            }
+        ],
+        "key_takeaways": ["Final Insight"],
+    }
+
+
+# =========================
+# TESTS
+# =========================
+
+def test_creates_output_dir(tmp_path):
+    out_dir = tmp_path / "pdfs"
+
+    pdf_path = render_summary_pdf(sample_crisp(), str(out_dir))
+
+    assert Path(out_dir).exists()
+    assert Path(pdf_path).exists()
+
+
+def test_pdf_crisp_non_empty(tmp_path):
+    pdf_path = render_summary_pdf(sample_crisp(), str(tmp_path))
+
+    p = Path(pdf_path)
+
+    assert pdf_path.endswith(".pdf")
+    assert p.exists()
+    assert p.stat().st_size > 0
+    assert p.read_bytes().startswith(b"%PDF")
+    assert p.resolve().is_relative_to(tmp_path.resolve())
+
+
+def test_pdf_medium_non_empty(tmp_path):
+    pdf_path = render_summary_pdf(sample_medium(), str(tmp_path))
+
+    p = Path(pdf_path)
+
+    assert p.exists()
+    assert p.stat().st_size > 0
+    assert p.read_bytes().startswith(b"%PDF")
+    assert p.resolve().is_relative_to(tmp_path.resolve())
+
+
+def test_pdf_detailed_non_empty(tmp_path):
+    pdf_path = render_summary_pdf(sample_detailed(), str(tmp_path))
+
+    p = Path(pdf_path)
+
+    assert p.exists()
+    assert p.stat().st_size > 0
+    assert p.read_bytes().startswith(b"%PDF")
+    assert p.resolve().is_relative_to(tmp_path.resolve())
+
+
+def test_safe_filename_generation(tmp_path):
+    bad_title = "This is a VERY long / unsafe \\ title ??? with ### symbols !!! " * 5
+
+    data = sample_crisp()
+    data["video_title"] = bad_title
+
+    pdf_path = render_summary_pdf(data, str(tmp_path))
+
+    filename = Path(pdf_path).name
+
+    assert "/" not in filename
+    assert "\\" not in filename
+    assert " " not in filename
+    assert len(filename) < 150  # sanity limit
+
+
+def test_path_stays_inside_output_dir(tmp_path):
+    pdf_path = render_summary_pdf(sample_crisp(), str(tmp_path))
+
+    assert Path(pdf_path).resolve().is_relative_to(tmp_path.resolve())
+
+--- FILE: test_prompt_builder.py ---
+
+# test_prompt_builder.py
+
+import os
+import sys
+
+# Allow imports from project root
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from config.logging_setup import setup_logging
+from engine.transcript_fetcher import fetch_youtube_transcript
+from engine.prompt_builder import build_prompt
+
+
+# =========================
+# SETUP LOGGING
+# =========================
+
+setup_logging(context="test")
+
+
+# =========================
+# TEST FUNCTION
+# =========================
+
+# Step 1: Fetch transcript (same as your existing test)
+t = fetch_youtube_transcript("https://youtu.be/4gr5m1xz0Ds")
+
+# Step 2: Build prompt
+p = build_prompt("pdf_medium", t)
+
+# =========================
+# PRINT OUTPUT
+# =========================
+
+print("\n=== MODE INFO ===")
+print("Mode Key:", p.mode_key)
+print("Output Type:", p.output_type)
+print("Template Version:", p.prompt_template_version)
+
+print("\n=== PROMPT PREVIEW ===")
+print(p.final_prompt[:1000])  # First 1000 chars for sanity check
+# print(p.final_prompt)  
+
+--- FILE: test_summariser.py ---
+
+﻿
+
+--- FILE: test_transcript.py ---
+
+# test_transcript.py
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from config.logging_setup import setup_logging
+from engine.transcript_fetcher import fetch_youtube_transcript
+
+setup_logging(context="test")
+
+r = fetch_youtube_transcript("https://youtu.be/4gr5m1xz0Ds")
+
+print(r.video_title)
+print(r.word_count)
+print(r.transcript_text[:500])

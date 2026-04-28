@@ -33,6 +33,14 @@ class Settings:
     GROQ_API_KEY:       str = os.getenv("GROQ_API_KEY", "")
     OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
 
+    # Developer model overrides (local testing only).
+    # GOOGLE_MODEL is supported as an alias because many LangChain examples use it.
+    GEMINI_MODEL: str = os.getenv(
+        "GEMINI_MODEL",
+        os.getenv("GOOGLE_MODEL", "gemini-2.5-flash-lite"),
+    )
+    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
     # ── Optional / Future ─────────────────────────────────────────
     YOUTUBE_DATA_API_KEY:     str = os.getenv("YOUTUBE_DATA_API_KEY", "")
     WHATSAPP_API_KEY:         str = os.getenv("WHATSAPP_API_KEY", "")

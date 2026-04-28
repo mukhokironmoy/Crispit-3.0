@@ -76,9 +76,11 @@ TELEGRAM_BOT_TOKEN=your_bot_token_here
 
 # Google Gemini API
 GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-2.5-flash-lite
 
 # Optional: Other LLM providers
 GROQ_API_KEY=
+GROQ_MODEL=llama-3.3-70b-versatile
 OPENROUTER_API_KEY=
 
 # Flask (for web dashboard, currently not used)

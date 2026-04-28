@@ -1,0 +1,1126 @@
+
+
+--- FILE: llm_client.py ---
+
+# engine/llm_client.py
+
+import os
+from typing import Optional
+
+from config.logging_setup import get_logger
+
+# Providers
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
+from tenacity import stop_after_attempt
+
+
+# =========================
+# LOGGER
+# =========================
+
+logger = get_logger(__name__)
+
+
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+
+
+def _env_model(*names: str, default: str) -> str:
+    for name in names:
+        value = os.getenv(name)
+        if value:
+            return value.strip()
+    return default
+
+
+def get_llm_model_name(llm) -> str:
+    return str(getattr(llm, "model_name", getattr(llm, "model", "")))
+
+
+# =========================
+# FACTORY FUNCTION
+# =========================
+
+def build_llm(
+    provider: str,
+    api_key: str,
+    model_name: Optional[str] = None,
+):
+    """
+    Build and return a LangChain LLM client.
+
+    This function ONLY constructs a client.
+    It does NOT:
+    - Rotate keys
+    - Handle fallback
+    - Fetch keys from DB
+    - Retry calls
+    """
+
+    provider = provider.lower().strip()
+
+    logger.info(f"Building LLM client | provider={provider}")
+
+    # =========================
+    # GEMINI
+    # =========================
+    if provider in ("gemini", "google"):
+        model = model_name or _env_model(
+            "GEMINI_MODEL",
+            "GOOGLE_MODEL",
+            default=DEFAULT_GEMINI_MODEL,
+        )
+
+        logger.debug(f"Using Gemini model: {model}")
+
+        llm = ChatGoogleGenerativeAI(
+            model=model,
+            google_api_key=api_key,
+            temperature=0.2,
+            timeout=30,
+            max_retries=1,
+            retry_config={
+                "stop": stop_after_attempt(1)
+            }
+        )
+
+        logger.info("Gemini client created successfully")
+        return llm
+
+    # =========================
+    # GROQ
+    # =========================
+    elif provider == "groq":
+        model = model_name or _env_model("GROQ_MODEL", default=DEFAULT_GROQ_MODEL)
+
+        logger.debug(f"Using Groq model: {model}")
+
+        llm = ChatGroq(
+            model=model,
+            groq_api_key=api_key,
+            temperature=0.2,
+            timeout=60,
+        )
+
+        logger.info("Groq client created successfully")
+        return llm
+
+    # =========================
+    # UNKNOWN PROVIDER
+    # =========================
+    else:
+        logger.error(f"Unsupported provider: {provider}")
+        raise ValueError(f"Unsupported provider: {provider}")
+
+
+--- FILE: llm_errors.py ---
+
+
+
+--- FILE: output_validator.py ---
+
+# engine/output_validator.py
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Callable, Any, Optional, Literal
+
+from pydantic import BaseModel, ValidationError
+
+
+# =========================
+# 1. MARKDOWN CLEANUP
+# =========================
+
+def strip_markdown_fences(text: str) -> str:
+    """
+    Removes ```json ... ``` or ``` ... ``` fences from LLM output.
+    """
+    text = text.strip()
+
+    # Match ```json ... ``` OR ``` ... ```
+    pattern = r"^```(?:json)?\s*(.*?)\s*```$"
+    match = re.match(pattern, text, re.DOTALL | re.IGNORECASE)
+
+    if match:
+        return match.group(1).strip()
+
+    return text
+
+
+# =========================
+# 2. PYDANTIC MODELS
+# =========================
+
+class TextSummary(BaseModel):
+    channel_name: str
+    video_title: str
+    mode: Literal["text_crisp", "text_short"]
+    points: list[str]
+
+
+class PdfCrispSummary(BaseModel):
+    channel_name: str
+    video_title: str
+    video_url: str
+    mode: Literal["pdf_crisp"]
+    points: list[str]
+
+
+class SummarySection(BaseModel):
+    title: str
+    points: list[str]
+
+
+class PdfStructuredSummary(BaseModel):
+    channel_name: str
+    video_title: str
+    video_url: str
+    mode: Literal["pdf_medium", "pdf_detailed"]
+    sections: list[SummarySection]
+    key_takeaways: list[str]
+
+
+# =========================
+# 3. VALIDATION LOGIC
+# =========================
+
+def _validate_business_rules(data: dict) -> None:
+    """
+    Applies mode-specific constraints AFTER schema validation.
+    """
+
+    mode = data.get("mode")
+
+    if mode == "text_crisp":
+        if not (3 <= len(data["points"]) <= 10):
+            raise ValueError("text_crisp must have 3–10 points")
+
+    elif mode == "text_short":
+        if not (8 <= len(data["points"]) <= 15):
+            raise ValueError("text_short must have 8–15 points")
+
+    elif mode == "pdf_crisp":
+        if not (5 <= len(data["points"]) <= 10):
+            raise ValueError("pdf_crisp must have 5–10 points")
+
+    elif mode == "pdf_medium":
+        sections = data["sections"]
+        takeaways = data["key_takeaways"]
+
+        if not (2 <= len(sections) <= 5):
+            raise ValueError("pdf_medium must have 2–5 sections")
+
+        if not (2 <= len(takeaways) <= 4):
+            raise ValueError("pdf_medium must have 2–4 key_takeaways")
+
+    elif mode == "pdf_detailed":
+        sections = data["sections"]
+        takeaways = data["key_takeaways"]
+
+        if not (3 <= len(sections) <= 7):
+            raise ValueError("pdf_detailed must have 3–7 sections")
+
+        if not (3 <= len(takeaways) <= 5):
+            raise ValueError("pdf_detailed must have 3–5 key_takeaways")
+
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+
+
+def validate_summary_output(raw_text: str, mode_key: str) -> dict:
+    """
+    Full pipeline:
+    1. Strip markdown fences
+    2. Parse JSON
+    3. Validate schema
+    4. Apply business rules
+    """
+
+    cleaned = strip_markdown_fences(raw_text)
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid JSON: {e}")
+
+    # =========================
+    # SCHEMA VALIDATION
+    # =========================
+
+    try:
+        if mode_key in ["text_crisp", "text_short"]:
+            obj = TextSummary(**parsed)
+
+        elif mode_key == "pdf_crisp":
+            obj = PdfCrispSummary(**parsed)
+
+        elif mode_key in ["pdf_medium", "pdf_detailed"]:
+            obj = PdfStructuredSummary(**parsed)
+
+        else:
+            raise ValueError(f"Unsupported mode_key: {mode_key}")
+
+    except ValidationError as e:
+        raise ValueError(f"Schema validation failed: {e}")
+
+    # =========================
+    # MODE MATCH CHECK
+    # =========================
+
+    if obj.mode != mode_key:
+        raise ValueError(f"Mode mismatch: expected {mode_key}, got {obj.mode}")
+
+    # =========================
+    # BUSINESS RULES
+    # =========================
+
+    _validate_business_rules(parsed)
+
+    return parsed
+
+
+# =========================
+# 4. RETRY LOOP
+# =========================
+
+class ValidatorRetryExhausted(RuntimeError):
+    pass
+
+
+def run_with_retry(
+    generate_once: Callable[[Optional[str]], str],
+    max_attempts: int = 3,
+) -> dict:
+    """
+    Retry loop for correcting malformed LLM output.
+
+    generate_once(feedback) → raw LLM string output
+    """
+
+    last_error: Optional[str] = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            raw_output = generate_once(last_error)
+            return raw_output  # NOTE: validation should be done inside generate_once
+
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+
+            if attempt == max_attempts:
+                raise ValidatorRetryExhausted(
+                    f"Validation failed after {max_attempts} attempts. "
+                    f"Last error: {last_error}"
+                ) from exc
+
+    raise ValidatorRetryExhausted("Unreachable")
+
+--- FILE: pdf_renderer.py ---
+
+# engine/pdf_renderer.py
+
+import re
+import hashlib
+from pathlib import Path
+from typing import Dict, List
+
+from reportlab.lib.pagesizes import letter
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, ListFlowable
+from reportlab.lib.styles import getSampleStyleSheet
+
+from config.logging_setup import get_logger
+
+
+# =========================
+# LOGGER
+# =========================
+
+logger = get_logger(__name__)
+
+
+# =========================
+# HELPERS
+# =========================
+
+def _slugify(text: str, max_length: int = 80) -> str:
+    text = text.lower()
+
+    # remove path separators
+    text = text.replace("/", " ").replace("\\", " ")
+
+    # keep alphanumeric, space, hyphen
+    text = re.sub(r"[^a-z0-9\s-]", "", text)
+
+    # replace spaces with hyphens
+    text = re.sub(r"\s+", "-", text)
+
+    # collapse multiple hyphens
+    text = re.sub(r"-{2,}", "-", text)
+
+    text = text.strip("-")
+
+    if len(text) > max_length:
+        text = text[:max_length].rstrip("-")
+
+    return text
+
+
+def _safe_filename(title: str, mode: str, output_dir: Path) -> str:
+    base = f"{title}-{mode}"
+    slug = _slugify(base)
+
+    short_hash = hashlib.md5(base.encode()).hexdigest()[:6]
+
+    filename = f"{slug}-{short_hash}.pdf"
+
+    full_path = (output_dir / filename).resolve()
+
+    if not str(full_path).startswith(str(output_dir.resolve())):
+        logger.error("Unsafe file path detected | path=%s", full_path)
+        raise ValueError("Unsafe file path generated")
+
+    return str(full_path)
+
+
+# =========================
+# MAIN FUNCTION
+# =========================
+
+def render_summary_pdf(output_json: Dict, output_dir: str = "generated_pdfs") -> str:
+
+    video_title = output_json.get("video_title", "untitled")
+    channel_name = output_json.get("channel_name", "unknown")
+    video_url = output_json.get("video_url", "")
+    mode = output_json.get("mode", "unknown")
+
+    logger.info(
+        "Rendering PDF | mode=%s | title=%s",
+        mode,
+        video_title
+    )
+
+    output_path = Path(output_dir)
+
+    # =========================
+    # CREATE OUTPUT DIRECTORY
+    # =========================
+    try:
+        output_path.mkdir(parents=True, exist_ok=True)
+        logger.debug("Output directory ready | path=%s", output_path)
+    except Exception:
+        logger.exception("Failed to create output directory | path=%s", output_path)
+        raise
+
+    # =========================
+    # GENERATE SAFE FILENAME
+    # =========================
+    try:
+        pdf_path = _safe_filename(video_title, mode, output_path)
+        logger.debug("Generated filename | path=%s", pdf_path)
+    except Exception:
+        logger.exception(
+            "Failed to generate filename | mode=%s | title=%s",
+            mode,
+            video_title
+        )
+        raise
+
+    # =========================
+    # REPORTLAB SETUP
+    # =========================
+    doc = SimpleDocTemplate(pdf_path, pagesize=letter)
+    styles = getSampleStyleSheet()
+    elements = []
+
+    # =========================
+    # TITLE
+    # =========================
+    elements.append(Paragraph(f"<b>{video_title}</b>", styles["Title"]))
+    elements.append(Spacer(1, 10))
+
+    # =========================
+    # META INFO
+    # =========================
+    meta_text = f"{channel_name}"
+    if video_url:
+        meta_text += f" | {video_url}"
+
+    elements.append(Paragraph(meta_text, styles["Normal"]))
+    elements.append(Spacer(1, 15))
+
+    logger.debug("Added title and metadata to PDF")
+
+    # =========================
+    # CONTENT RENDERING
+    # =========================
+
+    # ---- pdf_crisp ----
+    if "points" in output_json:
+        points: List[str] = output_json["points"]
+        logger.debug("Rendering pdf_crisp | points=%d", len(points))
+
+        bullet_items = [Paragraph(p, styles["Normal"]) for p in points]
+        elements.append(ListFlowable(bullet_items, bulletType="bullet"))
+        elements.append(Spacer(1, 12))
+
+    # ---- pdf_medium / pdf_detailed ----
+    if "sections" in output_json:
+        sections = output_json["sections"]
+        logger.debug("Rendering sections | count=%d", len(sections))
+
+        for section in sections:
+            title = section.get("title", "")
+            content = section.get("points", [])
+
+            if title:
+                elements.append(Paragraph(f"<b>{title}</b>", styles["Heading2"]))
+                elements.append(Spacer(1, 8))
+
+            bullets = [Paragraph(p, styles["Normal"]) for p in content]
+            elements.append(ListFlowable(bullets, bulletType="bullet"))
+            elements.append(Spacer(1, 12))
+
+    # ---- key_takeaways ----
+    if "key_takeaways" in output_json:
+        takeaways = output_json["key_takeaways"]
+        logger.debug("Rendering key_takeaways | count=%d", len(takeaways))
+
+        elements.append(Paragraph("<b>Key Takeaways</b>", styles["Heading2"]))
+        elements.append(Spacer(1, 8))
+
+        bullets = [Paragraph(p, styles["Normal"]) for p in takeaways]
+        elements.append(ListFlowable(bullets, bulletType="bullet"))
+
+    # =========================
+    # BUILD PDF
+    # =========================
+    try:
+        doc.build(elements)
+        logger.info("PDF generated successfully | path=%s", pdf_path)
+    except Exception:
+        logger.exception(
+            "PDF generation failed | mode=%s | title=%s",
+            mode,
+            video_title
+        )
+        raise
+
+    return str(Path(pdf_path).resolve())
+
+--- FILE: prompt_builder.py ---
+
+# engine/prompt_builder.py
+
+from dataclasses import dataclass
+from typing import Optional
+
+from db.client import get_service_client
+from engine.transcript_fetcher import TranscriptResult
+from config.logging_setup import get_logger
+
+
+# =========================
+# LOGGER
+# =========================
+
+logger = get_logger(__name__)
+
+
+# =========================
+# OUTPUT STRUCTURE
+# =========================
+
+@dataclass
+class PromptBuildResult:
+    mode_key: str
+    output_type: str
+    prompt_template_version: int
+    final_prompt: str
+
+
+# =========================
+# MAIN FUNCTION
+# =========================
+
+def build_prompt(
+    mode_key: str,
+    transcript: TranscriptResult,
+    custom_prompt_text: Optional[str] = None,
+) -> PromptBuildResult:
+
+    logger.info(f"Building prompt | mode={mode_key} | video_id={transcript.video_id}")
+
+    client = get_service_client()
+
+    # =========================
+    # 1. VALIDATE MODE
+    # =========================
+    logger.debug("Fetching mode configuration from DB")
+
+    mode_res = (
+        client.table("note_modes")
+        .select("*")
+        .eq("mode_key", mode_key)
+        .limit(1)
+        .execute()
+    )
+
+    if not mode_res.data:
+        logger.error(f"Invalid mode_key: {mode_key}")
+        raise ValueError(f"Invalid mode_key: {mode_key}")
+
+    mode = mode_res.data[0]
+
+    output_type = mode["output_type"]
+    allows_custom = mode["allows_custom_prompt"]
+
+    logger.info(f"Mode validated | output_type={output_type} | allows_custom={allows_custom}")
+
+    # Validate custom prompt usage
+    if custom_prompt_text and not allows_custom:
+        logger.warning(f"Custom prompt not allowed for mode={mode_key}")
+        raise ValueError(f"Mode '{mode_key}' does not allow custom prompts.")
+
+    # =========================
+    # 2. FETCH ACTIVE PROMPT TEMPLATE
+    # =========================
+    logger.debug("Fetching active prompt template")
+
+    template_res = (
+        client.table("prompt_templates")
+        .select("*")
+        .eq("mode_key", mode_key)
+        .eq("is_active", True)
+        .order("version", desc=True)
+        .limit(1)
+        .execute()
+    )
+
+    if not template_res.data:
+        logger.error(f"No active prompt template found | mode={mode_key}")
+        raise ValueError(f"No active prompt template found for mode: {mode_key}")
+
+    template = template_res.data[0]
+
+    base_prompt = template["prompt_text"].strip()
+    version = template["version"]
+
+    logger.info(f"Prompt template loaded | version={version}")
+
+    # =========================
+    # 3. BUILD FINAL PROMPT
+    # =========================
+    logger.debug("Constructing final prompt")
+
+    final_prompt_parts = [
+        base_prompt,
+        "",
+        "VIDEO METADATA:",
+        f"- Channel: {transcript.channel_name}",
+        f"- Title: {transcript.video_title}",
+        f"- URL: {transcript.video_url}",
+        "",
+        "TRANSCRIPT:",
+        transcript.transcript_text,
+    ]
+
+    # Add custom instruction if allowed and present
+    if custom_prompt_text and allows_custom:
+        logger.info("Applying custom prompt instruction")
+        final_prompt_parts.extend([
+            "",
+            "CUSTOM INSTRUCTION:",
+            custom_prompt_text.strip(),
+        ])
+
+    final_prompt = "\n".join(final_prompt_parts)
+
+    logger.info(
+        f"Prompt built successfully | mode={mode_key} | length={len(final_prompt)} chars"
+    )
+
+    # =========================
+    # 4. RETURN STRUCTURED RESULT
+    # =========================
+
+    return PromptBuildResult(
+        mode_key=mode_key,
+        output_type=output_type,
+        prompt_template_version=version,
+        final_prompt=final_prompt,
+    )
+
+--- FILE: summariser.py ---
+
+﻿
+
+--- FILE: tracker.py ---
+
+
+
+--- FILE: transcript_fetcher.py ---
+
+"""
+engine/transcript_fetcher.py
+
+Fetch YouTube transcript + metadata in a clean, summarization-ready format.
+"""
+
+# engine/transcript_fetcher.py
+
+from dataclasses import dataclass
+import urllib.parse
+import urllib.request
+import json
+import re
+
+from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import (
+    TranscriptsDisabled,
+    NoTranscriptFound,
+    VideoUnavailable,
+)
+
+from config.logging_setup import get_logger
+
+logger = get_logger(__name__)
+
+
+# =========================
+# DATA STRUCTURE
+# =========================
+
+@dataclass
+class TranscriptResult:
+    video_id: str
+    video_url: str
+    video_title: str
+    channel_name: str
+    transcript_text: str
+    word_count: int
+    language: str
+
+
+# =========================
+# URL VALIDATION
+# =========================
+
+def _validate_url(url: str):
+    parsed = urllib.parse.urlparse(url)
+
+    if not parsed.scheme or not parsed.netloc:
+        logger.warning("Invalid URL format")
+        raise ValueError("Invalid URL format.")
+
+    if not any(domain in parsed.netloc for domain in ["youtube.com", "youtu.be"]):
+        logger.warning("Non-YouTube URL provided")
+        raise ValueError("Only YouTube URLs are supported.")
+
+
+def _extract_video_id(url: str) -> str:
+    _validate_url(url)
+
+    if "watch?v=" in url:
+        return url.split("watch?v=")[-1].split("&")[0]
+
+    if "youtu.be/" in url:
+        return url.split("youtu.be/")[-1].split("?")[0]
+
+    if "youtube.com/live/" in url:
+        return url.split("youtube.com/live/")[-1].split("?")[0]
+
+    match = re.search(r"(?:v=|\/)([0-9A-Za-z_-]{11})", url)
+    if match:
+        return match.group(1)
+
+    logger.warning("Failed to extract video ID")
+    raise ValueError("Could not extract video ID from URL.")
+
+
+# =========================
+# METADATA
+# =========================
+
+def _get_video_metadata(url: str):
+    oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url)}&format=json"
+
+    try:
+        with urllib.request.urlopen(oembed_url, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+
+        title = data.get("title", "").replace("\xa0", " ")
+        channel = data.get("author_name", "")
+
+        return title, channel
+
+    except Exception as e:
+        logger.exception("Failed to fetch metadata")
+        raise ValueError("Failed to fetch video metadata.")
+
+
+# =========================
+# TRANSCRIPT SELECTION
+# =========================
+
+def _choose_best_transcript(video_id: str):
+    from xml.etree.ElementTree import ParseError
+
+    api = YouTubeTranscriptApi()
+
+    try:
+        transcript_list = api.list(video_id)
+    except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable):
+        logger.warning(f"No transcripts available | video_id={video_id}")
+        raise ValueError("No transcripts available for this video.")
+    except Exception as e:
+        logger.exception("Transcript API failure")
+        raise ConnectionError(f"Transcript API failure: {e}")
+
+    manual = None
+    auto = None
+
+    for t in transcript_list:
+        if not t.is_generated:
+            if t.language_code.startswith("en"):
+                return t
+            if manual is None:
+                manual = t
+        else:
+            if auto is None:
+                auto = t
+
+    if manual:
+        return manual
+    if auto:
+        return auto
+
+    raise ValueError("No usable transcript found.")
+
+
+# =========================
+# FORMAT TRANSCRIPT
+# =========================
+
+def _format_transcript(entries):
+    lines = []
+
+    for entry in entries:
+        text = getattr(entry, "text", "").strip()
+
+        if text:
+            lines.append(text)
+
+    return "\n".join(lines)
+
+
+# =========================
+# MAIN FUNCTION
+# =========================
+
+def fetch_youtube_transcript(url: str) -> TranscriptResult:
+    logger.info(f"Fetching transcript | url={url}")
+
+    video_id = _extract_video_id(url)
+
+    title, channel = _get_video_metadata(url)
+
+    transcript_obj = _choose_best_transcript(video_id)
+
+    try:
+        entries = transcript_obj.fetch()
+    except Exception as e:
+        logger.exception("Transcript fetch failed")
+        raise ValueError(f"Failed to fetch transcript: {e}")
+
+    if not entries:
+        logger.warning("Transcript empty")
+        raise ValueError("Transcript is empty.")
+
+    transcript_text = _format_transcript(entries)
+    word_count = len(transcript_text.split())
+
+    logger.info(f"Transcript fetched successfully | words={word_count}")
+
+    return TranscriptResult(
+        video_id=video_id,
+        video_url=url,
+        video_title=title,
+        channel_name=channel,
+        transcript_text=transcript_text,
+        word_count=word_count,
+        language=transcript_obj.language_code,
+    )
+
+# Test
+"""
+python -c "from engine.transcript_fetcher import fetch_youtube_transcript; r = fetch_youtube_transcript('https://youtu.be/4gr5m1xz0Ds?si=G3M2OleBgV-U7civ'); print(r.video_title); print(r.word_count); print(r.transcript_text[:500])"
+"""
+
+--- FILE: __init__.py ---
+
+
+
+--- FILE: legacy/input_validator.py ---
+
+"""
+app/services/input_validator.py
+Input validation utilities
+"""
+
+from engine.legacy.youtube_data import get_video_id
+from config.logging_setup import get_engine_logger
+
+# Use the centralized engine logger
+logger = get_engine_logger()
+
+def validate_input(input_text, user):
+    """Validate multiple YouTube URLs from user input"""
+    # Split the input into urls
+    urls = [url.strip() for url in input_text.split("\n") if url.strip()]
+
+    # Initialize the output dictionary
+    valid_url_data = []
+    invalid_urls = []
+
+    for url in urls:
+        # Get video id
+        try:
+            video_id = get_video_id(url)
+            valid_url_data.append({"url": url, "video_id": video_id})  
+
+        except Exception as e:
+            logger.exception(f"user_id={user.id} username={user.username} | Invalid URL sent by user: {url}")
+            invalid_urls.append(f"{url} - {str(e)}")       
+
+    return valid_url_data, invalid_urls
+
+
+--- FILE: legacy/text_splitter.py ---
+
+"""
+app/utils/text_splitter.py
+Text splitting utilities for Telegram message limits
+"""
+
+def split_text_for_telegram(text: str, max_length: int = 4096) -> list:
+    """
+    Split text into chunks that fit Telegram's message length limit.
+    Tries to split at newlines to preserve formatting.
+    """
+    if len(text) <= max_length:
+        return [text]
+    
+    chunks = []
+    current_chunk = ""
+    
+    # Try to split by paragraphs first
+    paragraphs = text.split("\n")
+    
+    for paragraph in paragraphs:
+        # If a single paragraph is too long, split it by sentences
+        if len(paragraph) > max_length:
+            sentences = paragraph.split(". ")
+            for sentence in sentences:
+                if len(current_chunk) + len(sentence) + 2 > max_length:
+                    if current_chunk:
+                        chunks.append(current_chunk.strip())
+                    current_chunk = sentence
+                else:
+                    current_chunk += (". " if current_chunk else "") + sentence
+        else:
+            # If adding this paragraph exceeds limit, start new chunk
+            if len(current_chunk) + len(paragraph) + 1 > max_length:
+                if current_chunk:
+                    chunks.append(current_chunk.strip())
+                current_chunk = paragraph
+            else:
+                current_chunk += ("\n" if current_chunk else "") + paragraph
+    
+    if current_chunk:
+        chunks.append(current_chunk.strip())
+    
+    return chunks
+
+
+--- FILE: legacy/transcriptor.py ---
+
+"""
+app/services/transcriptor.py
+YouTube transcript fetching and processing
+"""
+
+from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import TranscriptsDisabled, NoTranscriptFound, VideoUnavailable
+from datetime import timedelta
+from pathlib import Path
+from logging import logger
+from app.db.base import SessionLocal
+from app.db.models import ReusableRequests
+
+def choose_transcript(video_id):
+    """Choose the best available transcript (manual > autogenerated)"""
+    ytt_api = YouTubeTranscriptApi()
+    try:
+        transcript_list = ytt_api.list(video_id)
+    except (TranscriptsDisabled, NoTranscriptFound, VideoUnavailable):
+        return None
+    except Exception as e:
+        raise ConnectionError(f"Transcript Retrieval API Failure: {e}")
+
+    # Set up the transcript variables
+    auto_generated_transcript = None
+    manual_transcript = None
+
+    # Choose the correct transcript object
+    for transcript in transcript_list:
+        if transcript.is_generated == False:
+            # If a manual english transcript exists then choose that
+            if transcript.language_code.startswith("en"):
+                manual_transcript = transcript
+                break
+            # If a manual non english transcript exists then choose that
+            if manual_transcript == None:
+                manual_transcript = transcript
+        else:
+            # Choose the auto generated transcript as a fallback
+            if auto_generated_transcript == None:
+                auto_generated_transcript = transcript
+
+    # Return the manual one if exists else return autogenerated one
+    if manual_transcript:
+        return manual_transcript
+    else:
+        return auto_generated_transcript
+
+def format_time(seconds):
+    """Convert seconds to HH:MM:SS format"""
+    return str(timedelta(seconds=int(seconds)))
+
+async def get_transcript(transcript, user, video_id):
+    """Fetch and save transcript to file"""
+    if transcript is None:
+        raise ValueError("No subtitle found for this YouTube URL")
+    
+    try:
+        # Get transcript data
+        data = transcript.fetch()
+
+        # Set the output directory
+        out_dir = Path(f"data/transcripts")
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Set the output path
+        out_path = Path(f"{out_dir}/{video_id}_transcript.txt")
+
+        # Write the transcript onto the file
+        with out_path.open('w', encoding='utf-8', newline="\n") as f:
+            for entry in data:
+                formatted_time = format_time(entry.start)
+                text = entry.text
+                f.write(f"{formatted_time} : {text}\n")
+
+        return str(out_path)
+    
+    except Exception as e:
+        raise ValueError(f"Error occurred: {e}")
+
+async def fetch_transcript_for_notes(user, video_id):
+    """Fetch transcript for notes generation, using cache if available"""
+    # Check if a request exists for the same video id
+    session = SessionLocal()
+    prev_request = session.query(ReusableRequests).filter(
+        (ReusableRequests.video_id == video_id) & 
+        (ReusableRequests.type == "Transcript")
+    ).first()
+    
+    # Check if the transcript file exists
+    if prev_request:
+        transcript_path = Path(prev_request.file_path)
+        
+        if transcript_path.exists():
+            logger.info(f"user_id={user.id} username={user.username} | Transcript exists in cache")
+            session.close()
+            return transcript_path
+
+    else:
+        logger.info(f"user_id={user.id} username={user.username} | No previous request exists for given video id.")
+
+    # Generate new transcript
+    try:
+        transcript_object = choose_transcript(video_id)
+    except ConnectionError as e:
+        session.close()
+        logger.exception(f"user_id={user.id} username={user.username} | API Failure while fetching transcript for notes.")
+        raise Exception(f"Transcript API Failure: {e}")
+
+    # If no transcript return None
+    if not transcript_object:
+        session.close()
+        logger.exception(f"user_id={user.id} username={user.username} | No subtitles available for url provided by user.")
+        return None
+    
+    # Get the transcript if available
+    try:
+        transcript_path = await get_transcript(transcript_object, user, video_id)
+        logger.info(f"user_id={user.id} username={user.username} | Transcript generated successfuly for video id {video_id}")
+    except Exception as e:
+        session.close()
+        logger.exception(f"user_id={user.id} username={user.username} | Error while getting transcript.")
+        raise
+
+    session.close()
+    return transcript_path
+
+
+--- FILE: legacy/youtube_data.py ---
+
+"""
+app/services/youtube_data.py
+YouTube data extraction and validation utilities
+"""
+
+import json
+import urllib.parse
+import urllib.request
+import re
+
+def validate_url(url: str):
+    """Validate if URL is a proper YouTube URL"""
+    parsed = urllib.parse.urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError("Invalid or malformed URL. Please enter a valid link.")
+    
+    valid_domains = ["youtube.com", "youtu.be"]
+    if not any(domain in parsed.netloc for domain in valid_domains):
+        raise ValueError("Only supported YouTube links are allowed.")
+
+def get_yt_data(url: str) -> dict:
+    """Extract title and uploader from YouTube URL using oembed"""
+    o = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url)}&format=json"
+    with urllib.request.urlopen(o, timeout=5) as r:
+        data = json.loads(r.read().decode("utf-8"))
+        clean_title = data.get("title", "").replace("\xa0", " ")
+    return {
+        "Title": clean_title,
+        "Uploader": data.get("author_name"),
+    }
+
+def get_video_id(url):
+    """Extract video ID from YouTube URL"""
+    validate_url(url)
+    if "watch?v=" in url:
+        return url.split("watch?v=")[-1].split("&")[0]
+    elif "youtu.be/" in url:
+        return url.split("youtu.be/")[-1].split("?")[0]
+    elif "youtube.com/live/" in url:
+        return url.split("youtube.com/live/")[-1].split("?")[0]
+
+    match = re.search(r"(?:v=|\/)([0-9A-Za-z_-]{11})", url)
+    if match:
+        return match.group(1)
+
+    raise ValueError("Invalid YouTube URL format!")
